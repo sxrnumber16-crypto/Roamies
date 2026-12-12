@@ -1,10 +1,11 @@
-# Release: tag a version (e.g. `git tag v0.1.0 && git push origin v0.1.0`) or run it by hand.
-# Builds a signed + notarized macOS DMG (Apple silicon and Intel), a Windows installer and the Linux beta (AppImage,
+# Release: tag a version (e.g. `git tag v0.2.0 && git push origin v0.2.0`) or run it by hand.
+# Salman JR Edition (a fork of Roamies): this fork holds no Apple or Tauri signing secrets, so the macOS
+# signing/notarization steps below run only when those secrets exist, and there are no signed update
+# bundles or latest.json manifest (v1 ships without auto-update; users install from the Releases page).
+# Builds a macOS DMG (Apple silicon and Intel), a Windows installer and the Linux beta (AppImage,
 # .deb and .rpm), then attaches them to a draft GitHub release for you to review and publish. The Linux leg is allowed
 # to fail: the release goes out for macOS and Windows either way, just without Linux files. CI (ci.yml) builds and tests on Linux,
 # macOS and Windows for every push and pull request, without signing.
-# Each build also uploads a signed update bundle; the manifest job writes latest.json, the feed the
-# in-app updater reads from the newest published release.
 name: Release
 
 on:
@@ -89,7 +90,7 @@ jobs:
 
       # Developer ID certificate into a throwaway keychain (removed at the end of the job).
       - name: Import Apple signing certificate
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && secrets.APPLE_CERTIFICATE != ''
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -137,15 +138,14 @@ jobs:
           } catch { Write-Host "Couldn't prefetch NSIS ($_); the bundler will download it itself." }
 
       # build.sh copies the web files, bundles the sidecar, then runs `cargo tauri build`. On macOS, Tauri
-      # signs with APPLE_SIGNING_IDENTITY and notarizes with APPLE_ID/APPLE_PASSWORD/APPLE_TEAM_ID.
-      - name: Build, sign and notarize
+      # signs with APPLE_SIGNING_IDENTITY and notarizes with APPLE_ID/APPLE_PASSWORD/APPLE_TEAM_ID when the
+      # certificate step above ran; without Apple secrets the macOS build is unsigned. No update bundles
+      # are signed (createUpdaterArtifacts is off in this fork), so no TAURI_SIGNING secrets are needed.
+      - name: Build (sign and notarize on macOS when Apple secrets exist)
         env:
           TAURI_BUNDLES: ${{ matrix.bundles }}
           # Tauri skips the Finder layout step (background, icon spots) when CI=true; Actions runners can run it.
           TAURI_BUNDLER_DMG_IGNORE_CI: 'true'
-          # Signs the update bundles (minisign); the public half is plugins.updater.pubkey in tauri.conf.json.
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
@@ -161,7 +161,7 @@ jobs:
           if (-not $setup) { throw 'No installer was built' }
           $p = Start-Process -FilePath $setup.FullName -ArgumentList '/S' -Wait -PassThru
           if ($p.ExitCode) { throw "The installer failed (exit code $($p.ExitCode))" }
-          $app = Get-ChildItem (Join-Path $env:LOCALAPPDATA 'Roamies'), (Join-Path $env:ProgramFiles 'Roamies') -Filter roamies.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          $app = Get-ChildItem (Join-Path $env:LOCALAPPDATA 'Salman JR'), (Join-Path $env:ProgramFiles 'Salman JR') -Filter roamies.exe -ErrorAction SilentlyContinue | Select-Object -First 1
           if (-not $app) { throw 'roamies.exe is not where the installer puts it' }
           $dir = $app.DirectoryName
           "Installed in $dir"
@@ -179,7 +179,7 @@ jobs:
           Set-Content (Join-Path $data 'sidekick.json') '{"onboarded":true,"setupVersion":2,"voice":false}'
           $env:ROAMIES_DATA_DIR = $data
           $run = Start-Process -FilePath $app.FullName -PassThru
-          $logs = Join-Path $data 'Roamies/Data/logs' # the old-layout sidekick.json above moves in there first
+          $logs = Join-Path $data 'SalmanJR/Data/logs' # the old-layout sidekick.json above moves in there first
           $started = $false
           for ($i = 0; $i -lt 60; $i++) {
             Start-Sleep -Seconds 1
@@ -189,14 +189,14 @@ jobs:
           $alive = -not $run.HasExited
           if ($alive) { taskkill /PID $run.Id /T /F | Out-Null }
           if (-not ($started -and $alive)) {
-            Get-Content (Join-Path $env:USERPROFILE 'Roamies/Data/logs/sidekick.log') -ErrorAction SilentlyContinue | Select-Object -Last 40
-            throw "The installed Roamies didn't start its sidecar (started: $started, still running: $alive)"
+            Get-Content (Join-Path $env:USERPROFILE 'SalmanJR/Data/logs/sidekick.log') -ErrorAction SilentlyContinue | Select-Object -Last 40
+            throw "The installed Salman JR didn't start its sidecar (started: $started, still running: $alive)"
           }
-          "The installed Roamies started its sidecar (pid $($run.Id))"
+          "The installed Salman JR started its sidecar (pid $($run.Id))"
 
       # Tauri notarizes the app inside; the DMG around it is a download of its own that macOS checks too.
       - name: Notarize the DMG
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && secrets.APPLE_ID != ''
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
@@ -207,16 +207,21 @@ jobs:
           xcrun stapler staple "$DMG"
 
       - name: Check the signature and notarization
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && secrets.APPLE_CERTIFICATE != ''
         run: |
           APP=$(ls -d src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.app | head -1)
           codesign --verify --deep --strict --verbose=2 "$APP"
           xcrun stapler validate "$APP"
           spctl --assess --type execute --verbose "$APP"
-          # The installer window layout lives in .DS_Store; without it the DMG opens as a plain folder.
           DMG=$(ls src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg | head -1)
           xcrun stapler validate "$DMG"
           spctl -a -t open --context context:primary-signature -v "$DMG"
+
+      - name: Check the DMG layout
+        if: runner.os == 'macOS'
+        run: |
+          # The installer window layout lives in .DS_Store; without it the DMG opens as a plain folder.
+          DMG=$(ls src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg | head -1)
           MNT=$(mktemp -d)
           hdiutil attach -nobrowse -readonly -noautoopen -mountpoint "$MNT" "$DMG" >/dev/null
           ls -la "$MNT"
@@ -226,7 +231,7 @@ jobs:
           [ $ok -eq 1 ]
 
       - name: Remove the signing keychain
-        if: always() && runner.os == 'macOS'
+        if: always() && runner.os == 'macOS' && secrets.APPLE_CERTIFICATE != ''
         run: security delete-keychain "$RUNNER_TEMP/build.keychain-db" || true
 
       - name: Attach to a draft release
@@ -235,64 +240,12 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           [[ "$TAG" == v* ]] || TAG="v$(node -p "require('./src-tauri/tauri.conf.json').version")"
-          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --draft --title "Roamies $TAG" --generate-notes || true
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --draft --title "Salman JR $TAG" --generate-notes || true
           shopt -s nullglob
           B=src-tauri/target/${{ matrix.target }}/release/bundle
           files=($B/dmg/*.dmg $B/nsis/*-setup.exe $B/appimage/*.AppImage $B/deb/*.deb $B/rpm/*.rpm)
           [ ${#files[@]} -gt 0 ] || { echo "No installers were built"; exit 1; }
-          # Update bundles: both Macs produce Roamies.app.tar.gz, so name them per architecture.
-          VER=$(node -p "require('./src-tauri/tauri.conf.json').version")
-          if [ "$RUNNER_OS" = macOS ]; then
-            ARCH=$([ "${{ matrix.target }}" = aarch64-apple-darwin ] && echo aarch64 || echo x64)
-            [ -f $B/macos/Roamies.app.tar.gz.sig ] || { echo "::error::No signed update bundle was built"; exit 1; }
-            cp $B/macos/Roamies.app.tar.gz "Roamies_${VER}_${ARCH}.app.tar.gz"
-            cp $B/macos/Roamies.app.tar.gz.sig "Roamies_${VER}_${ARCH}.app.tar.gz.sig"
-            files+=("Roamies_${VER}_${ARCH}.app.tar.gz" "Roamies_${VER}_${ARCH}.app.tar.gz.sig")
-          elif [ "$RUNNER_OS" = Linux ]; then
-            # In-app updates on Linux replace the AppImage; .deb and .rpm copies are pointed to the release page.
-            sigs=($B/appimage/*.AppImage.sig)
-            [ ${#sigs[@]} -gt 0 ] || { echo "::error::No signed update AppImage was built"; exit 1; }
-            files+=("${sigs[@]}")
-          else
-            sigs=($B/nsis/*-setup.exe.sig)
-            [ ${#sigs[@]} -gt 0 ] || { echo "::error::No signed update installer was built"; exit 1; }
-            files+=("${sigs[@]}")
-          fi
+          # No signed update bundles: this fork ships without auto-update (createUpdaterArtifacts is off),
+          # so the installers above are the whole release.
           gh release upload "$TAG" "${files[@]}" --clobber
 
-  manifest:
-    needs: build
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-      - name: Write latest.json for the in-app updater
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          VER=$(node -p "require('./showcase/tauri/src-tauri/tauri.conf.json').version")
-          TAG="${GITHUB_REF_NAME}"; [[ "$TAG" == v* ]] || TAG="v$VER"
-          mkdir -p sigs && gh release download "$TAG" -p '*.sig' -D sigs
-          # Download links go through the API (the updater asks for the file itself): GitHub's public release links
-          # (github.com/…/releases/download/…) have timed out (504) for hours while the API kept working.
-          gh release view "$TAG" --json assets > assets.json
-          VER="$VER" node -e '
-            const fs = require("fs"), { VER } = process.env;
-            const sig = (f) => fs.readFileSync("sigs/" + f, "utf8").trim();
-            const api = Object.fromEntries(JSON.parse(fs.readFileSync("assets.json", "utf8")).assets.map((a) => [a.name, a.apiUrl]));
-            const link = (f) => { if (!api[f]) throw new Error(`${f} is not on the release`); return api[f]; };
-            const platforms = {
-              "darwin-aarch64": `Roamies_${VER}_aarch64.app.tar.gz`,
-              "darwin-x86_64": `Roamies_${VER}_x64.app.tar.gz`,
-              "windows-x86_64": `Roamies_${VER}_x64-setup.exe`,
-            };
-            // The Linux beta leg may have failed: its AppImage is listed only when it and its signature are there.
-            const linux = `Roamies_${VER}_amd64.AppImage`;
-            if (api[linux] && fs.existsSync("sigs/" + linux + ".sig")) platforms["linux-x86_64"] = linux;
-            else console.log("No Linux AppImage on this release: latest.json leaves Linux out.");
-            const out = { version: VER, notes: `Roamies ${VER}`, pub_date: new Date().toISOString(), platforms: {} };
-            for (const [k, f] of Object.entries(platforms)) out.platforms[k] = { signature: sig(f + ".sig"), url: link(f) };
-            fs.writeFileSync("latest.json", JSON.stringify(out, null, 2));
-          '
-          cat latest.json
-          gh release upload "$TAG" latest.json --clobber
